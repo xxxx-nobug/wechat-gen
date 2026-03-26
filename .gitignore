@@ -9,7 +9,9 @@ bin-release/
 pdf/
 output/
 .history/
-__pycache__/
+.vscode/
+frontend/node_modules/
+
 
 # Executables
 *.swf

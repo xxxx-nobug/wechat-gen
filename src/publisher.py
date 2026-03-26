@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, List
 
 from dotenv import load_dotenv
 
@@ -49,6 +50,76 @@ def _run_mcp(payload: Dict[str, Any], mcp_path: Optional[Path] = None, timeout: 
 def list_themes(mcp_path: Optional[Path] = None) -> Dict[str, Any]:
     payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
     return _run_mcp(payload, mcp_path=mcp_path)
+
+
+def get_theme_options(mcp_path: Optional[Path] = None) -> List[Dict[str, str]]:
+    """
+    Return structured theme options from wenyan-mcp.
+
+    Preferred path:
+      tools/call -> list_themes (returns per-theme JSON text blocks)
+    Fallback path:
+      tools/list -> parse publish_article.theme_id description examples
+    """
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "list_themes", "arguments": {}},
+    }
+    response = _run_mcp(payload, mcp_path=mcp_path)
+    content = response.get("result", {}).get("content", [])
+
+    parsed: List[Dict[str, str]] = []
+    for item in content:
+        if not isinstance(item, dict):
+            continue
+        text = item.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        theme_id = str(obj.get("id", "")).strip()
+        if not theme_id:
+            continue
+        parsed.append(
+            {
+                "id": theme_id,
+                "name": str(obj.get("name", "")).strip() or theme_id,
+                "description": str(obj.get("description", "")).strip(),
+            }
+        )
+
+    if parsed:
+        uniq: Dict[str, Dict[str, str]] = {}
+        for theme in parsed:
+            uniq[theme["id"]] = theme
+        return list(uniq.values())
+
+    # Fallback to tools/list description parsing
+    tools_response = list_themes(mcp_path=mcp_path)
+    tools = tools_response.get("result", {}).get("tools", [])
+    for tool in tools:
+        if not isinstance(tool, dict) or tool.get("name") != "publish_article":
+            continue
+        desc = (
+            tool.get("inputSchema", {})
+            .get("properties", {})
+            .get("theme_id", {})
+            .get("description", "")
+        )
+        if not isinstance(desc, str):
+            continue
+        match = re.search(r"e\.g\.,\s*([^)]+)", desc)
+        if not match:
+            continue
+        ids = [part.strip() for part in match.group(1).split(",") if part.strip()]
+        if ids:
+            return [{"id": theme_id, "name": theme_id, "description": ""} for theme_id in ids]
+
+    return [{"id": "default", "name": "Default", "description": "Default theme"}]
 
 
 def publish_article(markdown: str, theme_id: str = "default", mcp_path: Optional[Path] = None) -> Dict[str, Any]:

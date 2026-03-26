@@ -1,6 +1,6 @@
 # wechat-gen — 多智能体公众号内容流水线
 
-用多智能体协作完成公众号文章的“策划 → 写作 → 审校 → 迭代 → 终稿 → 图示建议 → 可选发布”。核心模型默认使用 DeepSeek（OpenAI 兼容接口），并提供可选的 MCP 网页搜索与自动发布能力。
+用多智能体协作完成公众号文章的"策划 → 写作 → 审校 → 迭代 → 终稿 → 图示建议 → 可选发布"。核心模型默认使用 DeepSeek（OpenAI 兼容接口），并提供可选的 Tavily AI 搜索与自动发布能力。
 
 ![image-20260111162413796](http://picture.treehole.fun/img/202601111624013.png)
 
@@ -8,51 +8,76 @@
 
 ```
 wechat-gen/
-├── run_pipeline.py              # 主流程入口（生成 + 可选发布）
+├── run_pipeline.py              # 自动模式入口（生成 + 可选发布）
+├── run_interactive.py           # 交互模式入口（命令行）
 ├── run_publish.py               # 仅发布已有 Markdown
 ├── run_pdf_pipeline.py          # PDF 流程（当前停用）
+├── start_web.py                 # Web UI 启动脚本
+├── stop_web.py                  # Web UI 停止脚本
+├── api_server.py                # FastAPI 后端服务
 ├── src/
 │   ├── agents.py                # 多智能体角色封装
 │   ├── prompts.py               # 提示词加载器（默认读取 prompts/*.md）
 │   ├── llm_client.py            # DeepSeek/OpenAI 兼容客户端（含工具调用）
 │   ├── pipeline.py              # 主流程编排与迭代控制
 │   ├── publisher.py             # 调用 wenyan-mcp 发布
-│   ├── web_search_mcp.py         # MCP 网页搜索客户端
+│   ├── tavily_search.py         # Tavily AI 搜索客户端
 │   └── image_generator.py       # 图片生成接口（当前停用）
 ├── prompts/                     # 提示词库
-├── mcp/                         # MCP 服务集合（open-webSearch、wenyan-mcp 等）
+│   ├── planner.md               # Planner 提示词
+│   ├── writer.md                # Writer 提示词
+│   ├── critic.md                # Critic 提示词
+│   ├── refiner.md               # Refiner 提示词
+│   ├── guided_rewriter.md       # Guided Rewriter 提示词
+│   └── diagram.md               # Diagram Planner 提示词
+├── frontend/                    # React 前端应用
+│   ├── src/
+│   │   ├── pages/
+│   │   │   ├── HomePage.tsx     # 首页（登录/历史记录）
+│   │   │   └── StudioPage.tsx   # 工作流画布页面
+│   │   ├── services/            # API 服务层
+│   │   ├── types/               # TypeScript 类型定义
+│   │   └── lib/                 # 工具库（Supabase 等）
+│   ├── package.json
+│   ├── vite.config.ts           # Vite 配置（含代理）
+│   └── .env.example             # 前端环境变量模板
+├── mcp/                         # MCP 服务集合
+│   └── wenyan-mcp/              # 公众号发布 MCP
+├── supabase/                    # Supabase 数据库脚本
+│   └── article_runs.sql         # 建表脚本
 ├── output/                      # 生成物落盘（自动创建）
 ├── assets/                      # 占位图等静态资源
-└── requirements.txt
+├── requirements.txt
+└── .env.example                 # 环境变量模板
 ```
 
-## 为什么要做成“多智能体 + 任务单闭环”
+## 为什么要做成"多智能体 + 任务单闭环"
 
-公众号技术文章的难点通常不在“写不出来”，而在“写出来不稳定”：同样的主题，有时结构清晰、有时跳步严重；有时事实严谨、有时自信胡写；更关键的是你很难快速定位问题、也很难把改稿过程收敛到可发布质量。
+公众号技术文章的难点通常不在"写不出来"，而在"写出来不稳定"：同样的主题，有时结构清晰、有时跳步严重；有时事实严谨、有时自信胡写；更关键的是你很难快速定位问题、也很难把改稿过程收敛到可发布质量。
 
-如果把公众号写作当作“让一个模型一次写好”，或“让一个模型反复重写”，在真实生产里会反复遇到三类不可控：
+如果把公众号写作当作"让一个模型一次写好"，或"让一个模型反复重写"，在真实生产里会反复遇到三类不可控：
 
 1. **质量不可控**：同一套提示词、同一份材料，产出质量波动大；错误往往藏在细节（数字、边界条件、因果表述、实验设置等）。
 2. **改稿不可控**：改稿像重新写一篇，每轮都可能引入新问题；很难说清到底改了哪些点。
 3. **交付不可控**：最终能否发布取决于多项硬约束（结构、事实、可读性、字数、图片/封面），而这些约束如果在中途被破坏，往往要回滚重来。
 
-`wechat-gen` 的设计思路来自更工程化的内容生产经验：把内容生成从创作黑盒拆成可控链路，把质量保障从“主观评价”变成“可执行、可验收的协议”，让系统能稳定收敛到“可发布”的交付标准。
+`wechat-gen` 的设计思路来自更工程化的内容生产经验：把内容生成从创作黑盒拆成可控链路，把质量保障从"主观评价"变成"可执行、可验收的协议"，让系统能稳定收敛到"可发布"的交付标准。
 
 因此它并不是让模型自由发挥写得更漂亮，而是把内容生产做成一个可控流程：
 
-- **可控**：把“主观审稿意见”变成“可执行任务单”，让修改有明确边界与优先级。
-- **可验收**：每条任务都有验收标准；Refiner 输出“执行回执”，Critic 能逐条核对。
-- **可收敛**：每轮只输出“下一轮最小任务单”，问题集合逐步缩小；收益递减时提前停止，避免无休止润色。
+- **可控**：把"主观审稿意见"变成"可执行任务单"，让修改有明确边界与优先级。
+- **可验收**：每条任务都有验收标准；Refiner 输出"执行回执"，Critic 能逐条核对。
+- **可收敛**：每轮只输出"下一轮最小任务单"，问题集合逐步缩小；收益递减时提前停止，避免无休止润色。
 - **可追溯**：每一步落盘留痕（outline/draft/critique/refined/report/verify/final），便于复盘与迭代提示词。
 
-这样把创作的不确定性，转化成工程化的“审校—执行—验收”闭环，并在最后加入交付前的硬性校验（字数/图片/frontmatter），保证输出能发布、可复用、可迭代。
+这样把创作的不确定性，转化成工程化的"审校—执行—验收"闭环，并在最后加入交付前的硬性校验（字数/图片/frontmatter），保证输出能发布、可复用、可迭代。
 
 ## 适用场景 / 非目标场景
 
 ### 适用场景
 
 - **论文/报告解读**：把原文材料转成公众号读者能读懂的结构化文章（可选搜索补充背景与最新进展）。
-- **技术趋势/产品分析**：对新技术、新产品、新模型做结构化拆解，输出“主线清晰、可读性友好”的稿件。
+- **技术趋势/产品分析**：对新技术、新产品、新模型做结构化拆解，输出"主线清晰、可读性友好"的稿件。
 - **已有内容改写/二次加工**：给一份 Markdown/文本作为 `--source`，抽取图表并在终稿回插，形成可发布版本。
 - **需要稳定交付的内容流水线**：希望每次产出可追踪、可复盘，且能在有限迭代内收敛到可发布质量。
 
@@ -65,11 +90,13 @@ wechat-gen/
 ## 功能亮点
 
 - 多智能体闭环：Planner → Writer → Critic ↔ Refiner → Guided Rewriter → Diagram Planner。
-- 结构化审校：Critic 输出“可执行任务单”，Refiner 返回“执行回执”，支持 2–3 轮迭代。
-- 事实检索可选：Writer / Critic(Plan) 可按需调用 MCP 网页搜索。
-- 输出可追踪：每次运行落盘到 `output/run-YYYYMMDD-HHMMSS`，保留完整版本链路。
+- 结构化审校：Critic 输出"可执行任务单"，Refiner 返回"执行回执"，支持 2–3 轮迭代。
+- 事实检索可选：Writer / Critic(Plan) 可按需调用 Tavily AI 搜索。
+- 输出可追踪：每次运行落盘到 `output/run-{run_id}`，保留完整版本链路。
 - 图片与资源处理：自动插入 frontmatter；缺图时补占位图；支持从 `--source` 中抽取图片/表格再插入。
 - 可选发布：对接 `wenyan-mcp` 推送公众号草稿箱。
+- Web UI 可视化：React + ReactFlow 工作流画布，实时展示节点执行状态。
+- 用户认证与历史记录：Supabase 用户系统，支持登录后持久化执行历史。
 
 ## 架构与多智能体协作
 
@@ -79,18 +106,18 @@ wechat-gen/
 - **Writer**：根据大纲与上下文生成首稿；默认不自行添加图片，仅在用户提供图片 URL 时插入。
 - **Critic (Plan/Verify)**：
   - Plan：对照原始材料输出任务单（P0/P1/P2，含定位与验收标准）。
-  - Verify：验收 Refiner 的修改，给出 PASS / NEED_FIX 与下一轮“最小任务单”。
+  - Verify：验收 Refiner 的修改，给出 PASS / NEED_FIX 与下一轮"最小任务单"。
 - **Refiner**：逐条执行 Critic 任务，产出 refined 正文 + 执行回执（APPLIED/DEFERRED）。
 - **Guided Rewriter**：读取最新 critique + outline，产出可发布终稿；当状态 PASS 时，仅轻量润色。
 - **Diagram Planner**：基于终稿给出 2–4 条图示建议（目前仅输出文字）。
 
 ### 协作闭环与终止策略
 
-- Critic 与 Refiner 通过“任务单/回执”建立可验收的闭环，避免盲改。
+- Critic 与 Refiner 通过"任务单/回执"建立可验收的闭环，避免盲改。
 - 迭代终止条件：
   - Critic 判定 `PASS`；
   - 或者改动比例过小且无关键 must-fix（收益递减提前停止）。
-- Guided Rewriter 使用最新 critique，避免在终稿阶段“改回去”。
+- Guided Rewriter 使用最新 critique，避免在终稿阶段"改回去"。
 
 ### 端到端流程（简化示意）
 
@@ -114,277 +141,415 @@ Diagram Planner → diagrams.md
 Post-process → final.md (frontmatter + 图片处理) → 可选发布
 ```
 
-## 任务单驱动迭代打磨是如何工作的
-
-这套流程的关键在于：**把审稿从“主观评价”变成“工单（任务单）”，把改稿从“自由重写”变成“按工单施工”，再把验收从“通读凭感觉”变成“逐条对照验收标准”**。
-
-### 1) Plan：Critic 产出“可执行任务单”（带验收标准）
-
-第一次审稿（Plan 模式）不重写正文，只产出任务清单，典型字段包括：
-
-- **ID**：任务唯一编号（例如 `S1-LOGIC-01`）
-- **优先级**：P0/P1/P2（决定执行顺序）
-- **定位**：具体章节 + 段落提示（可定位到文本位置）
-- **问题**：问题是什么（逻辑/准确性/完整性/可读性…）
-- **修复目标**：修完要达成的读者体验/事实一致性目标
-- **验收标准**：做到什么算完成（可检查）
-- **建议改法**：给出最小改动方向（补一句过渡/补定义/改为保守表述/删除重复等）
-
-这样设计的好处是：Refiner 不用猜“你到底想怎么改”，只需照任务单逐条完成，并避免过度修改。
-
-### 2) Execute：Refiner 按任务单逐条修改，并输出“执行回执”
-
-Refiner 的输出分两部分：
-
-1. **Refined 正文**：修改后的完整 Markdown
-2. **refiner_report（执行回执）**：逐条说明每个 ID：
-   - 是否已完成（APPLIED）或延期（DEFERRED）
-   - 做了什么动作（insert/replace/merge/delete_repeat/rephrase）
-   - 改在什么位置（章节/段落提示）
-   - 如何满足验收标准（简短说明）
-
-执行回执的价值在于“可解释/可审计”：下一轮 Critic 不必在全文里“找不同”，而可以先按回执逐条核对，从而更快、更稳定地判断是否达标。
-
-### 3) Verify：Critic 逐条验收，并给出“下一轮最小任务单”
-
-第二次及后续（Verify 模式）不再从头评一次，而是：
-
-- 输出 **PASS / NEED_FIX**
-- 对上一轮 must-fix 的每个 ID 给出 **PASS/FAIL** 与原因
-- 若仍需修改：只输出“下一轮最小任务单”（未通过项 + 新增关键问题），不重复已通过项
-
-这能让迭代天然收敛：每轮问题集合都在变小，避免“改着改着又冒出一堆新需求”。
-
-### 4) 迭代终止：通过或收益递减提前停止
-
-终止条件包括：
-
-- Critic 验收 `PASS` → 结束迭代
-- 或者修改幅度极小且无关键 must-fix → 提前停止（避免无意义润色）
-
-这是一种产品取舍：公众号发布更关注“达到可发布标准并稳定交付”，而不是无限追求润色的边际收益。
-
-## 字数校验与长度对齐（交付约束）
-
-公众号文章是交付场景，除了“结构/事实/可读性”，还有一个决定能否发布与阅读体验的硬约束：**篇幅**。字数偏短会显得信息密度不足，偏长又会导致阅读疲劳和结构松散。为了让输出更可预期，`wechat-gen` 将字数控制纳入交付流程：当设置 `--target-words` 时，会在终稿阶段进行字数校验，并在必要时进行有限轮次的长度对齐。
-
-### 为什么把字数校验放在终稿阶段（Guided Rewriter 之后）
-
-这是一个刻意的流程设计：**先收敛内容质量，再对齐交付规格**。
-
-- 任务单阶段经常需要“补漏”（补定义/补限制/补设置）也需要“删赘述”，如果过早把字数卡死，会让 Refiner 在完成 must-fix与凑字数/压字数之间摇摆，反而拉长迭代并引入新问题。
-- Guided Rewriter 才是最终交付形态的统一阶段：语气、节奏、段落组织会定型；在此之前，草稿/中间稿的表达密度波动较大，早做字数判断意义有限。
-- 把字数对齐放在最后，能把它变成发布前质检：仅做长度微调，不改变结构与事实，从而减少终稿阶段“改回去/改散”的风险。
-
-### 字数统计方式
-
-字数由代码进行可复现统计：会剔除 Markdown 代码块与行内代码后，按启发式规则计数：
-
-- 统计中文 CJK 字符数（每个汉字计 1）
-- 统计英文/数字 token 数（连续字母数字串计 1）
-- 最终字数 = 中文字符数 + 英文/数字 token 数
-
-### 如何对齐（最多 2 轮“微调式”扩写/压缩）
-
-当设置 `--target-words` 时：
-
-- 系统根据容忍度（默认 ±10%，由 `WORD_TOLERANCE` 控制）计算目标范围；
-- 若终稿偏离范围，最多执行 2 轮长度修正（扩写/压缩）；
-- 每轮都强调：**只做长度微调，不改变结构与事实，不删除关键观点与案例**。
-  - 偏短：优先补解释/例子/背景/限定条件
-  - 偏长：优先删重复/赘述/无信息句
-
-## 输入与上下文处理
-
-- **输入来源**
-  - `--prompt`：一句话主题或需求。
-  - `--prompt-file`：从文件读取提示语。
-  - `--source`：已有 Markdown/文本；将作为上下文参考。
-- **资源抽取**
-  - 当提供 `--source` 时，自动抽取其中的图片和表格并在终稿中回插。
-  - 以“相邻上下文片段”定位，匹配失败则追加到末尾。
-- **图片与占位**
-  - 所有本地图片路径会被规范化为绝对路径；缺失图片用占位图替换。
-  - 若正文无图片且未指定 `--cover`，会自动插入占位图并设置为封面。
-- **字数控制**
-  - 设置 `--target-words` 时，终稿会在字数超出容忍范围时进行最多 2 轮“扩写/压缩”微调。
-
-## 输出结构
-
-运行会生成 `output/run-YYYYMMDD-HHMMSS/`，包含：
-
-- `outline.md`：Planner 生成的大纲。
-- `draft.md`：Writer 首稿。
-- `critique_plan.md`：Critic(Plan) 任务单。
-- `refined_iter*.md` / `refiner_report_iter*.md`：每轮 Refiner 执行结果与回执。
-- `critique_verify_iter*.md`：每轮 Critic 验收结果。
-- `critique.md`：最终一版评审意见（最新 critique）。
-- `refiner_report.md`：最终一版 Refiner 回执（最新 report）。
-- `refined.md`：最终 refined 版本（最后一轮）。
-- `guided.md`：终稿改写版本。
-- `diagrams.md`：图示建议（可选）。
-- `final.md`：最终发布 Markdown（含 frontmatter）。
-- `publish_result.json`：发布结果（若启用 `--publish`）。
-- `images/placeholder.png`：占位图（自动生成/拷贝）。
-- `search-mcp-*.log`：自动启动的搜索服务日志（若启用 `--search` 且本地服务未启动）。
-
-<img src="http://picture.treehole.fun/img/202601112050618.png" alt="image-20260111205049578" style="zoom:50%;" />
-
 ## 快速开始
 
 ### 1) 环境要求
 
 - Python 3.9+
-- Node.js 18+（MCP 服务需要）
+- Node.js 18+（前端与 MCP 服务需要）
 
 ### 2) 安装依赖
 
 ```bash
+# Python 依赖
 pip install -r requirements.txt
+
+# 前端依赖（Web UI 模式需要）
+cd frontend && npm install && cd ..
 ```
 
-### 3) 环境变量
+### 3) 配置环境变量
 
-必需：
+创建 `.env` 文件：
 
-- `DEEPSEEK_API_KEY`：DeepSeek 密钥。
+```bash
+# ============ 模型配置（可选） ============
+# DeepSeek API（非必需，前端页面可选择配置）
+DEEPSEEK_API_KEY=your_deepseek_api_key
+# 可选，默认为 https://api.deepseek.com
+DEEPSEEK_BASE_URL=https://api.deepseek.com
+# 可选，模型名称
+DEEPSEEK_MODEL=deepseek-chat
 
-可选：
+# ============ 搜索配置（可选） ============
+# Tavily AI 搜索（推荐，免费1000次/月）
+# 获取API Key: https://tavily.com/
+TAVILY_API_KEY=your_tavily_api_key
 
-- `DEEPSEEK_BASE_URL`：默认 `https://api.deepseek.com`
-- `DEEPSEEK_MODEL`：默认 `deepseek-chat`
-- `WECHAT_APP_ID` / `WECHAT_APP_SECRET`：发布公众号草稿箱必需
-- `WEBSEARCH_MCP_URL`：默认 `http://localhost:3000/mcp`
-- `WEBSEARCH_FALLBACK_ENGINES`：默认 `duckduckgo,exa,brave`
-- `WORD_TOLERANCE`：目标字数容忍度，默认 `0.1`
-- `MAX_REFINER_ITERS`：Critic ↔ Refiner 最大迭代轮数，默认 `3`
-- `PLACEHOLDER_IMAGE_PATH`：自定义占位图路径
+# ============ 公众号发布（可选） ============
+# 公众号发布所需（wenyan-mcp 使用）
+WECHAT_APP_ID=your_wechat_app_id
+WECHAT_APP_SECRET=your_wechat_app_secret
 
-### 4) 运行主流程
+# ============ 其他配置（可选） ============
+# 字数容忍度（默认 0.1，即 ±10%）
+WORD_TOLERANCE=0.1
+# 最大迭代轮数（默认 3）
+MAX_REFINER_ITERS=3
+
+# 图片生成（gemini-image-mcp，当前停用）
+OPENAI_API_KEY=your_gemini_api_key
+OPENAI_BASE_URL=https://api.your-openai-compatible-endpoint.com
+```
+
+### 4) 前端配置（Web UI 模式）
+
+创建 `frontend/.env` 文件：
+
+```bash
+# Supabase 配置（可选，用于用户登录和历史记录持久化）
+VITE_SUPABASE_URL=https://your-project-ref.supabase.co
+VITE_SUPABASE_ANON_KEY=your_supabase_anon_key
+
+# WebSocket 地址（可选，默认使用 Vite 代理）
+# VITE_WS_BASE=ws://localhost:8000
+```
+
+如需启用「账号登录 + 首页历史记录」，还需在 Supabase SQL Editor 执行建表脚本：
+
+```bash
+supabase/article_runs.sql
+```
+
+该脚本会创建三张核心表并配置 RLS：
+
+- `public.user_profiles`：业务用户资料（与 `auth.users` 一对一）
+- `public.article_runs`：文章生成记录（一对多）
+- `public.article_run_nodes`：节点级输出记录（一对多）
+
+### 5) 运行方式
+
+项目支持三种运行模式：
+
+#### 模式一：Web UI 模式（推荐）
+
+```bash
+python start_web.py
+```
+
+启动后访问：
+- **前端 UI**：http://localhost:3000
+- **后端 API**：http://localhost:8000
+- **API 文档**：http://localhost:8000/docs
+
+停止服务：
+```bash
+python stop_web.py
+```
+
+#### 模式二：命令行自动模式
 
 ```bash
 python run_pipeline.py \
   --prompt "帮我解读最新的 VLA 论文" \
   --title "VLA 论文解读" \
-  --theme rainbow \
-  --publish
+  --target-words 4000 \
+  --search
 ```
 
-从文件读取主题：
+一次性执行完整工作流，无需人工干预。
+
+#### 模式三：命令行交互模式
+
+```bash
+python run_interactive.py \
+  --prompt-file prompt.txt \
+  --title "文章标题" \
+  --target-words 4000 \
+  --search
+```
+
+每一步完成后暂停，允许用户查看、编辑后继续。
+
+## Web UI 功能说明
+
+### 首页（HomePage）
+
+![image-20260326153142068](http://picture.treehole.fun/img/202603261531316.png)
+
+路由：`/`
+
+- 登录/注册功能（需配置 Supabase）
+- 历史记录列表（搜索、过滤、删除）
+- 查看历史任务的 Markdown 输出
+- 支持访客模式（不登录也可使用）
+
+### 工作流画布（StudioPage）
+
+路由：`/studio`
+
+![image-20260326155002797](http://picture.treehole.fun/img/202603261550965.png)
+
+#### 左侧配置面板
+
+| 配置项 | 说明 |
+|--------|------|
+| 运行模式 | 自动模式 / 交互模式 |
+| 文章标题 | 可选，留空可自动生成 |
+| 主题 Topic | 可选，不填时使用标题 |
+| 指令 Prompt | 必填，生成目标与要求 |
+| Source 文件 | 可选，上传参考文件 |
+| 发布设置 | 是否发布到公众号草稿箱 |
+| 发布主题 | wenyan-mcp 主题样式 |
+| 封面图 | 可选，上传封面图片 |
+| 目标字数 | 期望字数（±10%） |
+| 语言 | 中文 / English |
+| 最大迭代轮数 | Critic ↔ Refiner 迭代次数 |
+| 启用网页搜索 | 使用 Tavily API 搜索 |
+| 启用图示规划 | 生成图示建议 |
+| 自动生成标题 | 自动生成文章标题 |
+
+#### 中间工作流画布
+
+实时显示多智能体协作的执行过程：
+
+1. **策划大纲** - Planner 生成结构化大纲
+2. **生成首稿** - Writer 根据大纲生成初稿
+3. **审稿任务单** - Critic 输出可执行任务单
+4. **迭代修改验收** - Refiner 修改 + Critic 验收循环
+5. **终稿改写** - Guided Rewriter 生成最终版本
+6. **图示规划** - Diagram Planner 给出图示建议
+7. **最终输出** - 生成带 frontmatter 的最终 Markdown
+
+每个节点实时显示：
+- 执行状态（等待中/执行中/已完成/已跳过/失败）
+- 执行消息
+- 迭代次数（如适用）
+
+#### 右侧输出面板
+
+点击任意节点可查看：
+- 节点名称与状态
+- Markdown 渲染后的内容
+- 刷新输出按钮
+
+#### 模型设置弹窗
+
+点击「模型设置」按钮可配置：
+- 多个模型配置（支持 DeepSeek、OpenAI、Qwen、Moonshot 等）
+- 默认模型选择
+- 按智能体指定模型（Planner、Writer、Critic 等）
+- 模型连接测试
+
+模型配置保存在浏览器本地存储，刷新后自动恢复。
+
+### 交互模式特性
+
+启用交互模式后：
+- 每个步骤完成后自动暂停
+- 右侧面板显示当前步骤输出
+- 提供「继续执行」和「编辑后继续」按钮
+- 编辑后可保存修改并继续
+- 用户修改的内容会在后续步骤中被使用
+
+## 命令行参数
+
+### run_pipeline.py（自动模式）
+
+```bash
+python run_pipeline.py [OPTIONS]
+```
+
+| 参数 | 说明 |
+|------|------|
+| `--title` | 最终 frontmatter 的标题（必填） |
+| `--topic` | 主题，不填则等同于标题 |
+| `--prompt` | 一句话主题或需求 |
+| `--prompt-file` | 从文件读取提示语 |
+| `--source` | 已有 Markdown/文本作为上下文 |
+| `--cover` | 指定封面图路径 |
+| `--target-words` | 期望字数（±10%） |
+| `--max-iters` | 迭代轮数（默认 3） |
+| `--lang` | 语言：`zh` / `en` |
+| `--search` | 启用 Tavily AI 搜索 |
+| `--no-diagram` | 跳过图示规划 |
+| `--publish` | 发布到公众号草稿箱 |
+| `--theme` | 发布主题样式 |
+| `--output` | 自定义输出目录 |
+
+示例：
 
 ```bash
 python run_pipeline.py \
   --prompt-file prompt.txt \
-  --title "从AI泡沫到基础设施革命：黄仁勋详解人工智能新趋势" \
+  --title "从AI泡沫到基础设施革命" \
   --target-words 4000 \
   --max-iters 3 \
   --search \
-  --search-engine "duckduckgo" \
   --theme rainbow \
   --publish
 ```
 
-使用已有 Markdown 作为上下文：
+### run_interactive.py（交互模式）
 
-```bash
-python run_pipeline.py \
-  --source /path/to/source.md \
-  --title "从原文改写的公众号稿" \
-  --target-words 2000
-```
+参数与 `run_pipeline.py` 相同，执行时每步暂停等待用户确认。
 
-例子：
-
-![image-20260111205009991](http://picture.treehole.fun/img/202601112050113.png)
-
-## 命令行参数
-
-- `--title`：最终 frontmatter 的标题（必填）。
-- `--topic`：主题，不填则等同于标题。
-- `--prompt` / `--prompt-file` / `--source`：输入来源三选一或叠加。
-- `--cover`：指定封面图路径（写入 frontmatter）。
-- `--target-words`：期望字数（±10%）。
-- `--max-iters`：迭代轮数（默认 3）。
-- `--lang`：`zh` / `en`。
-- `--search` / `--search-engine`：启用 MCP 搜索及指定引擎。
-- `--no-diagram`：跳过图示规划。
-- `--generate-images`：图像生成（当前停用，仅保留接口）。
-- `--publish` / `--theme`：发布到公众号草稿箱（wenyan-mcp）。
-- `--output`：自定义输出目录（默认 `output/`）。
-- `--no-progress`：关闭进度日志。
-
-## 发布与验收
-
-仅发布已有 Markdown：
+### run_publish.py（仅发布）
 
 ```bash
 python run_publish.py --source /path/to/final.md --theme default
 ```
 
-注意：发布文件必须包含 frontmatter（至少 `title`），且正文或封面至少包含一张图片；可用 `--skip-validate` 跳过校验。格式如下：
+发布文件必须包含 frontmatter（至少 `title`），且正文或封面至少包含一张图片。
 
-```
----
-title: 文章标题
-cover: /absolute/path/to/cover.png
----
+## API 接口
 
-正文内容...
-```
+### REST API
 
-- `title`：必填
-- `cover`：可选（但如果正文没有图片，最好提供 cover，或让系统自动插入占位图作为封面）
+| 端点 | 方法 | 说明 |
+|------|------|------|
+| `/api/pipeline/start` | POST | 启动工作流 |
+| `/api/pipeline/{run_id}/status` | GET | 获取运行状态 |
+| `/api/pipeline/{run_id}/nodes` | GET | 获取节点列表 |
+| `/api/pipeline/{run_id}/output/{node_type}` | GET | 获取节点输出 |
+| `/api/pipeline/{run_id}/stop` | POST | 停止工作流 |
+| `/api/pipeline/{run_id}/resume` | POST | 恢复已停止的工作流 |
+| `/api/pipeline/{run_id}/continue` | POST | 继续执行（交互模式） |
+| `/api/pipeline/active` | GET | 获取活动的工作流列表 |
+| `/api/publisher/themes` | GET | 获取发布主题列表 |
+| `/api/models/test` | POST | 测试模型配置 |
+
+### WebSocket
+
+| 端点 | 说明 |
+|------|------|
+| `/ws/{run_id}` | 实时进度更新 |
+
+WebSocket 消息类型：
+- `init`：初始化状态
+- `node_update`：节点状态更新
+- `log`：日志消息
+- `status_update`：工作流状态更新
+- `waiting_for_input`：等待用户输入（交互模式）
+- `diagnostic`：诊断信息
+
+## 输出结构
+
+运行会生成 `output/run-{run_id}/`，包含：
+
+| 文件 | 说明 |
+|------|------|
+| `outline.md` | Planner 生成的大纲 |
+| `draft.md` | Writer 首稿 |
+| `critique_plan.md` | Critic(Plan) 任务单 |
+| `refined_iter*.md` | 每轮 Refiner 执行结果 |
+| `refiner_report_iter*.md` | 每轮 Refiner 执行回执 |
+| `critique_verify_iter*.md` | 每轮 Critic 验收结果 |
+| `critique.md` | 最终评审意见 |
+| `refiner_report.md` | 最终 Refiner 回执 |
+| `refined.md` | 最终 refined 版本 |
+| `guided.md` | 终稿改写版本 |
+| `diagrams.md` | 图示建议（可选） |
+| `final.md` | 最终发布 Markdown（含 frontmatter） |
+| `publish_result.json` | 发布结果（若启用 `--publish`） |
+| `.pipeline_meta.json` | 运行元数据 |
+| `.pipeline_state.json` | 交互模式状态快照 |
+
+## 前端技术栈
+
+| 技术 | 版本 | 说明 |
+|------|------|------|
+| React | 18.x | UI 框架 |
+| TypeScript | 5.x | 类型安全 |
+| Vite | 5.x | 构建工具 |
+| Ant Design | 5.x | UI 组件库 |
+| ReactFlow | 11.x | 工作流画布 |
+| React Router | 7.x | 路由管理 |
+| Supabase JS | 2.x | 用户认证与数据持久化 |
+| marked | 9.x | Markdown 渲染 |
 
 ## MCP 服务说明
-
-### open-webSearch（可选）
-
-- 目录：`mcp/open-webSearch-main`
-- 启用方式：运行时加 `--search`
-- 运行逻辑：若本地服务未启动且 URL 为 localhost，脚本会自动启动并在 `output/` 写入日志。
-- 支持引擎：`baidu,bing,linuxdo,csdn,duckduckgo,exa,brave,juejin`
-
-手动构建/启动：
-
-```bash
-cd mcp/open-webSearch-main
-npm install
-npm run build
-MODE=http PORT=3000 npm run start
-```
 
 ### wenyan-mcp（可选发布）
 
 - 目录：`mcp/wenyan-mcp`
-- 入口：`node mcp/wenyan-mcp/dist/index.js`
 - 发布前需配置 `WECHAT_APP_ID` / `WECHAT_APP_SECRET`
+- 用于公众号排版与草稿箱发布
 
 ## 配置与定制
 
-- **Prompt 定制**：`prompts/` 下的 `planner.md` / `writer.md` / `critic.md` / `refiner.md` / `guided_rewriter.md` / `diagram.md`。
-- **模型覆盖**：`MODEL_WRITER` / `MODEL_CRITIC` / `MODEL_REFINER` / `MODEL_GUIDED_REWRITER` / `MODEL_DIAGRAM`。
-- **长度与输出控制**：
-  - `MAXTOK_DEFAULT` / `MINCHARS_DEFAULT`
-  - `MAXTOK_{ROLE}` / `MINCHARS_{ROLE}`（如 `MAXTOK_WRITER`）
-- **图片生成（预留）**：`src/image_generator.py` 走 Omni-Adapter MCP，需 `OMNI_MCP_URL`，当前主流程未启用。
-- **字数容忍度**：`WORD_TOLERANCE`：默认 0.1（±10%）
-- **迭代轮数**：`MAX_REFINER_ITERS`：默认 3
+### Prompt 定制
+
+修改 `prompts/` 下的文件：
+- `planner.md` - 大纲生成提示词
+- `writer.md` - 首稿生成提示词
+- `critic.md` - 审稿提示词
+- `refiner.md` - 修改执行提示词
+- `guided_rewriter.md` - 终稿改写提示词
+- `diagram.md` - 图示规划提示词
+
+### 模型配置
+
+环境变量覆盖：
+- `DEEPSEEK_MODEL` - 默认模型
+- `MODEL_WRITER` / `MODEL_CRITIC` / `MODEL_REFINER` / `MODEL_GUIDED_REWRITER` / `MODEL_DIAGRAM` - 按角色指定模型
+
+Web UI 中可通过「模型设置」弹窗配置多个模型并按智能体指定。
+
+### 长度与输出控制
+
+- `MAXTOK_DEFAULT` / `MINCHARS_DEFAULT` - 默认最大/最小长度
+- `MAXTOK_{ROLE}` / `MINCHARS_{ROLE}` - 按角色指定
+- `WORD_TOLERANCE` - 字数容忍度（默认 0.1）
+- `MAX_REFINER_ITERS` - 最大迭代轮数（默认 3）
+
+## 故障排查
+
+### Web UI 无法启动
+
+```bash
+# 检查端口占用
+lsof -i :3000  # 前端
+lsof -i :8000  # 后端
+
+# 检查依赖
+pip install -r requirements.txt
+cd frontend && npm install && cd ..
+```
+
+### WebSocket 连接失败
+
+- 确保后端服务已启动（`python start_web.py`）
+- 检查浏览器控制台错误信息
+- 确认 Vite 代理配置正确（`frontend/vite.config.ts`）
+
+### 生成失败
+
+- 检查 `.env` 中的 `DEEPSEEK_API_KEY` 是否正确
+- 查看终端输出的错误日志
+- 检查 `output/run-{run_id}/` 目录下的中间文件
+
+### 交互模式无法继续
+
+- 确保点击「继续执行」按钮
+- 检查 WebSocket 连接状态
+- 查看浏览器控制台是否有错误
+
+### Supabase 登录失败
+
+- 确认 `frontend/.env` 中的 `VITE_SUPABASE_URL` 和 `VITE_SUPABASE_ANON_KEY` 正确
+- 确认已在 Supabase 中执行建表脚本
+- 检查 Supabase 项目是否启用邮箱登录
 
 ## 已知限制
 
 - `run_pdf_pipeline.py` 已暂时下线：需先自行将 PDF 转为 Markdown 再运行主流程。
-- 图像生成功能在主流程中标记为“暂时停用”。
+- 图像生成功能在主流程中标记为"暂时停用"。
+- Supabase 配置为可选，不配置时仍可使用访客模式。
 
 ## 相关资源
 
 - 文颜（wenyan）/ wenyan-mcp：用于公众号排版与草稿箱发布
-  https://yuzhi.tech/wenyan
-  https://yuzhi.tech/docs/wenyan/theme
-  https://github.com/caol64/wenyan-mcp
+  - https://yuzhi.tech/wenyan
+  - https://yuzhi.tech/docs/wenyan/theme
+  - https://github.com/caol64/wenyan-mcp
 
-- 搜索MCP：
-  https://github.com/Aas-ee/open-webSearch
+- Tavily AI 搜索：
+  - https://tavily.com
+
+- Supabase：
+  - https://supabase.com
 
 ## 致谢
 
-项目基于ccblog进行改造，感谢作者分享 [ccblog](https://github.com/Mor-Li/ccblog)
+项目基于 ccblog 进行改造，感谢作者分享 [ccblog](https://github.com/Mor-Li/ccblog)
